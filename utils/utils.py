@@ -1,171 +1,138 @@
-import torchvision.transforms as transforms
-import torchvision.datasets as datasets
-from torch.utils.data import Dataset, DataLoader
-import torch.nn as nn
-import torch
-from torch.autograd.gradcheck import zero_gradients
-import time
-import shutil
-import sys
-import numpy as np
+"""Data, model wrapper, PGD evaluation and checkpoint helpers.
 
-def read_vision_dataset(path, batch_size=128, num_workers=4, dataset='CIFAR10', transform=None):
-    '''
-    Read dataset available in torchvision
-    
-    Arguments:
-        dataset : string
-            The name of dataset, it should be available in torchvision
-        transform_train : torchvision.transforms
-            train image transformation
-            if not given, the transformation for CIFAR10 is used
-        transform_test : torchvision.transforms
-            train image transformation
-            if not given, the transformation for CIFAR10 is used
-    Return: 
-        trainloader, testloader
-    '''
-    if not transform and dataset=='CIFAR10':
-        transform = transforms.Compose([
-            transforms.ToTensor(),
-            transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
-        ])
-        
-    trainset = getattr(datasets,dataset)(root=path, train=True, download=True, transform=transform)
-    trainloader = DataLoader(trainset, batch_size=batch_size, shuffle=True, num_workers=num_workers)
-    testset = getattr(datasets,dataset)(root=path, train=False, download=True, transform=transform)
-    testloader = DataLoader(testset, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    
+Images stay in [0, 1] everywhere (data loaders, attacks, CURE's finite differences). The
+per-channel normalization lives inside the model (`Normalize`), so an l_inf budget of 8/255 and
+the clipping to valid images are exact. The original repo normalized in the loader and attacked
+in normalized space, approximating 1/std by 5.
+"""
+import glob
+import os
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchvision.datasets as datasets
+import torchvision.transforms as transforms
+from torch.utils.data import DataLoader
+
+from utils.resnet import ResNet18
+
+CIFAR10_MEAN = (0.4914, 0.4822, 0.4465)
+CIFAR10_STD = (0.2023, 0.1994, 0.2010)
+
+
+def default_device():
+    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+class Normalize(nn.Module):
+    """Per-channel normalization as the first layer, so the model takes images in [0, 1]."""
+
+    def __init__(self, mean, std):
+        super().__init__()
+        self.register_buffer('mean', torch.tensor(mean).view(1, -1, 1, 1))
+        self.register_buffer('std', torch.tensor(std).view(1, -1, 1, 1))
+
+    def forward(self, x):
+        return (x - self.mean) / self.std
+
+
+def cifar_resnet18(num_classes=10):
+    """ResNet-18 for CIFAR that takes images in [0, 1]."""
+    return nn.Sequential(Normalize(CIFAR10_MEAN, CIFAR10_STD), ResNet18(num_classes=num_classes))
+
+
+def find_dataset_root(folder='cifar-10-batches-py', search_dirs=('/kaggle/input',)):
+    """Return the parent of `folder` if a copy is found under `search_dirs` (e.g. a Kaggle
+    dataset attached to the notebook), else None."""
+    for d in search_dirs:
+        hits = glob.glob(os.path.join(d, '**', folder), recursive=True)
+        if hits:
+            return os.path.dirname(hits[0])
+    return None
+
+
+def read_vision_dataset(path, batch_size=128, num_workers=2, dataset='CIFAR10', augment=True,
+                        download=True):
+    """Train and test loaders with images in [0, 1].
+
+    augment: random crop (padding 4) and horizontal flip on the training set, the standard
+        CIFAR recipe. The original repo used none.
+    download: set False when `path` is read-only and already holds the data (Kaggle input).
+    """
+    test_tf = transforms.ToTensor()
+    train_tf = transforms.Compose([
+        transforms.RandomCrop(32, padding=4),
+        transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(),
+    ]) if augment else test_tf
+
+    ds = getattr(datasets, dataset)
+    trainset = ds(root=path, train=True, download=download, transform=train_tf)
+    testset = ds(root=path, train=False, download=download, transform=test_tf)
+    kw = dict(num_workers=num_workers, pin_memory=torch.cuda.is_available(),
+              persistent_workers=num_workers > 0)
+    trainloader = DataLoader(trainset, batch_size=batch_size, shuffle=True, drop_last=True, **kw)
+    testloader = DataLoader(testset, batch_size=batch_size, shuffle=False, **kw)
     return trainloader, testloader
 
-def pgd(inputs, net, epsilon=[1.], targets=None, step_size=0.04, num_steps=20, epsil=5./255.*8):
 
+def pgd(net, x, y, eps=8 / 255, step_size=2 / 255, num_steps=20, random_start=True):
+    """l_inf PGD (Madry et al.) on images in [0, 1]. Returns the adversarial images.
+
+    The model is put in eval mode; its parameters get no gradient.
     """
-       :param image: Image of size HxWx3
-       :param net: network (input: images, output: values of activation **BEFORE** softmax).
-       :param num_classes: num_classes (limits the number of classes to test against, by default = 10)
-       :param overshoot: used as a termination criterion to prevent vanishing updates (default = 0.02).
-       :param max_iter: maximum number of iterations for deepfool (default = 50)
-       :return: minimal perturbation that fools the classifier, number of iterations that it required, new estimated_label and
-       perturbed image
-    """
-    input_shape = inputs.shape
-    pert_image = inputs.clone().to('cuda:0')
-    w = torch.zeros(input_shape)
-    r_tot = torch.zeros(input_shape)
-    
-    denormal = transforms.Compose([transforms.Normalize((0., 0., 0.), (1/0.2023, 1/0.1994, 1/0.2010)),
-                             transforms.Normalize((-0.4914, -0.4822, -0.4465), (1., 1., 1.))])                                   
-    normal = transforms.Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))
-
-    pert_image = pert_image + (torch.rand(inputs.shape).to('cuda:0')-0.5)*2*epsil
-    pert_image = pert_image.to('cuda:0')
-    
-    for ii in range(num_steps):
-        pert_image.requires_grad_()    
-        zero_gradients(pert_image)
-        fs = net.eval()(pert_image)
-        loss_wrt_label = nn.CrossEntropyLoss()(fs, targets)
-        grad = torch.autograd.grad(loss_wrt_label, pert_image, only_inputs=True, create_graph=True, retain_graph=False)[0]
-
-        dr = torch.sign(grad.data)
-        pert_image.detach_()
-        pert_image += dr * step_size
-        for i in range(inputs.size(0)):
-            pert_image[i] = torch.min(torch.max(pert_image[i], inputs[i] - epsil), inputs[i] + epsil)
-            pert_image[i] = pert_image[i] / torch.Tensor([1/0.2023, 1/0.1994, 1/0.2010]).view(3,1,1).cuda()
-            pert_image[i] -= torch.Tensor([-0.4914, -0.4822, -0.4465]).view(3,1,1).cuda()
-            pert_image[i] = torch.clamp(pert_image[i], 0., 1.)
-            pert_image[i] = (pert_image[i] - torch.Tensor([0.4914, 0.4822, 0.4465]).view(3,1,1).cuda()) 
-            pert_image[i] /= torch.Tensor([0.2023, 0.1994, 0.2010]).view(3,1,1).cuda()
-                            
-            #pert_image[i] = normal(torch.clamp(pert_image[i], 0., 1.))[None, :, :, :]
-    
-    r_tot = pert_image - inputs
-    regul = np.linalg.norm(r_tot.cpu().flatten(start_dim=1, end_dim=-1), np.inf, axis=1)
-    regul = torch.Tensor(regul).view(-1,1,1,1).cuda()
-    r_tot = r_tot / regul
-    
-    return r_tot.cpu()
+    was_training = net.training
+    net.eval()
+    x = x.detach()
+    delta = torch.zeros_like(x)
+    if random_start:
+        delta.uniform_(-eps, eps)
+    delta = ((x + delta).clamp(0, 1) - x).requires_grad_(True)
+    for _ in range(num_steps):
+        loss = F.cross_entropy(net(x + delta), y)
+        grad, = torch.autograd.grad(loss, delta)
+        with torch.no_grad():
+            delta += step_size * grad.sign()
+            delta.clamp_(-eps, eps)
+            delta.copy_((x + delta).clamp(0, 1) - x)
+    net.train(was_training)
+    return (x + delta).detach()
 
 
-TOTAL_BAR_LENGTH = 65.
-last_time = time.time()
-begin_time = last_time
-term_width, _ = shutil.get_terminal_size()
-term_width = int(term_width)
+def evaluate(net, loader, device=None, eps=8 / 255, step_size=2 / 255, num_steps=20,
+             n_max=None):
+    """Clean and PGD accuracy (in %) on the first `n_max` points of `loader` (all if None).
+    eps=0 skips the attack."""
+    device = device or default_device()
+    was_training = net.training
+    net.eval()
+    clean = adv = total = 0
+    for x, y in loader:
+        if n_max is not None and total >= n_max:
+            break
+        if n_max is not None:
+            x, y = x[:n_max - total], y[:n_max - total]
+        x, y = x.to(device), y.to(device)
+        with torch.no_grad():
+            clean += (net(x).argmax(1) == y).sum().item()
+        if eps > 0:
+            x_adv = pgd(net, x, y, eps=eps, step_size=step_size, num_steps=num_steps)
+            with torch.no_grad():
+                adv += (net(x_adv).argmax(1) == y).sum().item()
+        total += y.size(0)
+    net.train(was_training)
+    return 100. * clean / total, (100. * adv / total if eps > 0 else None)
 
-def progress_bar(current, total, msg=None):
-    global last_time, begin_time
-    if current == 0:
-        begin_time = time.time()  # Reset for new bar.
 
-    cur_len = int(TOTAL_BAR_LENGTH*current/total)
-    rest_len = int(TOTAL_BAR_LENGTH - cur_len) - 1
+def save_checkpoint(path, **state):
+    """torch.save through a temporary file, so an interrupted save never leaves a broken file."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    torch.save(state, tmp)
+    os.replace(tmp, path)
 
-    sys.stdout.write(' [')
-    for i in range(cur_len):
-        sys.stdout.write('=')
-    sys.stdout.write('>')
-    for i in range(rest_len):
-        sys.stdout.write('.')
-    sys.stdout.write(']')
 
-    cur_time = time.time()
-    step_time = cur_time - last_time
-    last_time = cur_time
-    tot_time = cur_time - begin_time
-
-    L = []
-    L.append('  Step: %s' % format_time(step_time))
-    L.append(' | Tot: %s' % format_time(tot_time))
-    if msg:
-        L.append(' | ' + msg)
-
-    msg = ''.join(L)
-    sys.stdout.write(msg)
-    for i in range(term_width-int(TOTAL_BAR_LENGTH)-len(msg)-3):
-        sys.stdout.write(' ')
-
-    # Go back to the center of the bar.
-    for i in range(term_width-int(TOTAL_BAR_LENGTH/2)+2):
-        sys.stdout.write('\b')
-    sys.stdout.write(' %d/%d ' % (current+1, total))
-
-    if current < total-1:
-        sys.stdout.write('\r')
-    else:
-        sys.stdout.write('\n')
-    sys.stdout.flush()
-
-def format_time(seconds):
-    days = int(seconds / 3600/24)
-    seconds = seconds - days*3600*24
-    hours = int(seconds / 3600)
-    seconds = seconds - hours*3600
-    minutes = int(seconds / 60)
-    seconds = seconds - minutes*60
-    secondsf = int(seconds)
-    seconds = seconds - secondsf
-    millis = int(seconds*1000)
-
-    f = ''
-    i = 1
-    if days > 0:
-        f += str(days) + 'D'
-        i += 1
-    if hours > 0 and i <= 2:
-        f += str(hours) + 'h'
-        i += 1
-    if minutes > 0 and i <= 2:
-        f += str(minutes) + 'm'
-        i += 1
-    if secondsf > 0 and i <= 2:
-        f += str(secondsf) + 's'
-        i += 1
-    if millis > 0 and i <= 2:
-        f += str(millis) + 'ms'
-        i += 1
-    if f == '':
-        f = '0ms'
-    return f
+def load_checkpoint(path, device=None):
+    # Our own files only: they hold optimizer/scheduler states and Python lists.
+    return torch.load(path, map_location=device or default_device(), weights_only=False)
